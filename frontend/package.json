@@ -1,0 +1,22 @@
+{
+  "name": "opensearch-cerebro",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "mkdir -p node_modules/.cache && esbuild tests/shard-placement.test.jsx --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/shard-placement-test.mjs && node node_modules/.cache/shard-placement-test.mjs && esbuild tests/cerebro-dashboard.test.jsx --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/cerebro-dashboard-test.mjs && node node_modules/.cache/cerebro-dashboard-test.mjs && esbuild tests/shard-context-menu.interaction.test.jsx --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/shard-context-menu-interaction-test.mjs && node node_modules/.cache/shard-context-menu-interaction-test.mjs && esbuild tests/shard-relocation.interaction.test.jsx --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/shard-relocation-interaction-test.mjs && node node_modules/.cache/shard-relocation-interaction-test.mjs && esbuild tests/navigation-tree.interaction.test.jsx --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/navigation-tree-interaction-test.mjs && node node_modules/.cache/navigation-tree-interaction-test.mjs && esbuild tests/plugin-manager.interaction.test.jsx --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/plugin-manager-interaction-test.mjs && node node_modules/.cache/plugin-manager-interaction-test.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@vitejs/plugin-react": "^4.4.0",
+    "jsdom": "^26.1.0",
+    "vite": "^6.1.0"
+  }
+}
