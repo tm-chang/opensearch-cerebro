@@ -520,3 +520,26 @@ def test_plugin_management_allowlist_and_write_guards(client, monkeypatch):
     assert len(seen)==before
     client.post('/api/logout')
     assert call('stream_list').status_code==401
+
+
+def test_cluster_settings_describe_only_accepts_safe_exact_names(client, monkeypatch):
+    login(client)
+    add_cluster(client)
+    calls = []
+    async def upstream(cluster_id, profile, username, method, path, **kwargs):
+        calls.append((method, path))
+        return {'status': 200, 'data': {'settings': {}}}
+    monkeypatch.setattr(main, 'upstream', upstream)
+    endpoint = '/api/clusters/one/operations'
+    response = client.post(endpoint, json={'action': 'cluster_settings_describe', 'body': {'names': ['cluster.name', 'cluster.blocks.read_only']}})
+    assert response.status_code == 200
+    assert calls == [('GET', '/_cluster/settings/_describe?settings=cluster.name,cluster.blocks.read_only')]
+    for names in [[], ['cluster.*'], ['cluster.name&other=x'], ['x'] * 41]:
+        assert client.post(endpoint, json={'action': 'cluster_settings_describe', 'body': {'names': names}}).status_code == 400
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('url', ['https://example:bad', 'https://example:65536', 'https://example:0'])
+def test_profile_rejects_invalid_cluster_ports(url):
+    with pytest.raises(ValueError, match='port must be between 1 and 65535'):
+        main.validate_profile(main.ClusterProfile(id='example', url=url))

@@ -168,7 +168,7 @@ export default function PluginManager({cluster, profile, tab, api, request}) {
       })
       if (current === generation.current) setResult(data)
     } catch (err) {
-      if (current === generation.current) setError(err.message)
+      if (current === generation.current) setError(spec.write ? `${err.message} The operation outcome may be unknown. Check cluster state before retrying.` : err.message)
     } finally {
       if (current === generation.current) { pending.current = false; setBusy(false) }
     }

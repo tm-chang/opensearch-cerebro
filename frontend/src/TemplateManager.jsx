@@ -22,6 +22,7 @@ export default function TemplateManager({cluster, profile, api, request}) {
   const [result, setResult] = useState(null)
   const [busy, setBusy] = useState(false)
   const generation = useRef(0)
+  const pending = useRef(false)
   const spec = actions[action]
 
   useEffect(() => () => { generation.current++ }, [])
@@ -41,6 +42,7 @@ export default function TemplateManager({cluster, profile, api, request}) {
 
   async function submit(event) {
     event.preventDefault()
+    if (pending.current) return
     const resource = name.trim()
     if (spec.name && (!/^[a-zA-Z0-9_.-]+$/.test(resource) || ['.', '..', '_all'].includes(resource))) {
       setError('Enter one name containing letters, numbers, dots, underscores or hyphens.')
@@ -61,6 +63,7 @@ export default function TemplateManager({cluster, profile, api, request}) {
     const current = ++generation.current
     setError('')
     setResult(null)
+    pending.current = true
     setBusy(true)
     try {
       const data = await api(`/api/clusters/${encodeURIComponent(cluster)}/template-operations`, {
@@ -69,9 +72,9 @@ export default function TemplateManager({cluster, profile, api, request}) {
       })
       if (current === generation.current) setResult(data)
     } catch (err) {
-      if (current === generation.current) setError(err.message)
+      if (current === generation.current) setError(spec.write ? `${err.message} The operation outcome may be unknown. Check cluster state before retrying.` : err.message)
     } finally {
-      if (current === generation.current) setBusy(false)
+      if (current === generation.current) {pending.current = false; setBusy(false)}
     }
   }
 

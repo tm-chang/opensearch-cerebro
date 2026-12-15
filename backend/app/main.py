@@ -47,6 +47,12 @@ def validate_profile(cluster):
     parsed = urlsplit(cluster.url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise ValueError("Cluster URL must be an http(s) origin without credentials or path")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Cluster URL port must be between 1 and 65535") from exc
+    if port == 0:
+        raise ValueError("Cluster URL port must be between 1 and 65535")
     if bool(cluster.username_env) != bool(cluster.password_env):
         raise ValueError("Both credential environment variable names are required")
     if cluster.username_env and parsed.scheme != "https" and os.getenv("ALLOW_INSECURE_CLUSTER_HTTP", "false").lower() != "true":
@@ -554,6 +560,44 @@ async def template_operations(cluster_id: str, payload: TemplateOperation, x_cer
         return await upstream(cluster_id, x_cerebro_profile, username, method, path, json=payload.body)
     return await upstream(cluster_id, x_cerebro_profile, username, method, path)
 
+STATIC_OPERATIONS = {
+    'aliases_list': ('GET', '/_alias'),
+    'aliases_update': ('POST', '/_aliases'),
+    'templates_list': ('GET', '/_index_template'),
+    'repositories_list': ('GET', '/_snapshot'),
+    'cluster_settings_get': ('GET', '/_cluster/settings?include_defaults=true'),
+    'cluster_settings_update': ('PUT', '/_cluster/settings'),
+}
+
+
+NAMED_OPERATIONS = {
+    'index_create': ('PUT', '/{}'),
+    'index_delete': ('DELETE', '/{}'),
+    'index_open': ('POST', '/{}/_open'),
+    'index_close': ('POST', '/{}/_close'),
+    'index_refresh': ('POST', '/{}/_refresh'),
+    'index_flush': ('POST', '/{}/_flush'),
+    'index_force_merge': ('POST', '/{}/_forcemerge?wait_for_completion=false'),
+    'index_clear_cache': ('POST', '/{}/_cache/clear'),
+    'index_settings_get': ('GET', '/{}/_settings'),
+    'index_settings_update': ('PUT', '/{}/_settings'),
+    'index_mapping_get': ('GET', '/{}/_mapping'),
+    'analyze': ('POST', '/{}/_analyze'),
+    'template_save': ('PUT', '/_index_template/{}'),
+    'template_delete': ('DELETE', '/_index_template/{}'),
+    'repository_save': ('PUT', '/_snapshot/{}'),
+    'repository_delete': ('DELETE', '/_snapshot/{}'),
+    'snapshots_list': ('GET', '/_snapshot/{}/_all'),
+}
+
+
+TWO_NAME_OPERATIONS = {
+    'snapshot_create': ('PUT', '/_snapshot/{}/{}'),
+    'snapshot_delete': ('DELETE', '/_snapshot/{}/{}'),
+    'snapshot_restore': ('POST', '/_snapshot/{}/{}/_restore'),
+}
+
+
 @app.post("/api/clusters/{cluster_id}/operations")
 async def operation(cluster_id: str, payload: Operation, x_cerebro_profile: str = Header(), username: str = Depends(authenticated)):
     # Names are single path segments, never arbitrary user-supplied URLs.
@@ -562,10 +606,14 @@ async def operation(cluster_id: str, payload: Operation, x_cerebro_profile: str 
             raise HTTPException(400, "Provide a valid resource name")
         return quote(value, safe="")
     action = payload.action
-    static = {"aliases_list": ("GET", "/_alias"), "aliases_update": ("POST", "/_aliases"), "templates_list": ("GET", "/_index_template"), "repositories_list": ("GET", "/_snapshot"), "cluster_settings_get": ("GET", "/_cluster/settings?include_defaults=true"), "cluster_settings_update": ("PUT", "/_cluster/settings")}
-    named = {"index_create": ("PUT", "/{}"), "index_delete": ("DELETE", "/{}"), "index_open": ("POST", "/{}/_open"), "index_close": ("POST", "/{}/_close"), "index_refresh": ("POST", "/{}/_refresh"), "index_flush": ("POST", "/{}/_flush"), "index_force_merge": ("POST", "/{}/_forcemerge?wait_for_completion=false"), "index_clear_cache": ("POST", "/{}/_cache/clear"), "index_settings_get": ("GET", "/{}/_settings"), "index_settings_update": ("PUT", "/{}/_settings"), "index_mapping_get": ("GET", "/{}/_mapping"), "analyze": ("POST", "/{}/_analyze"), "template_save": ("PUT", "/_index_template/{}"), "template_delete": ("DELETE", "/_index_template/{}"), "repository_save": ("PUT", "/_snapshot/{}"), "repository_delete": ("DELETE", "/_snapshot/{}"), "snapshots_list": ("GET", "/_snapshot/{}/_all")}
-    double = {"snapshot_create": ("PUT", "/_snapshot/{}/{}"), "snapshot_delete": ("DELETE", "/_snapshot/{}/{}"), "snapshot_restore": ("POST", "/_snapshot/{}/{}/_restore")}
     body = payload.body
+    if action == "cluster_settings_describe":
+        names = payload.body.get("names")
+        if (set(payload.body) != {"names"} or not isinstance(names, list) or not 1 <= len(names) <= 40
+                or any(not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,255}", name) for name in names)):
+            raise HTTPException(400, "Provide 1 to 40 exact cluster setting names")
+        query = quote(",".join(names), safe=",")
+        return await upstream(cluster_id, x_cerebro_profile, username, "GET", f"/_cluster/settings/_describe?settings={query}")
     if action == "task_cancel":
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}:[0-9]{1,20}", payload.name):
             raise HTTPException(400, "Provide a valid node-qualified task ID")
@@ -577,14 +625,14 @@ async def operation(cluster_id: str, payload: Operation, x_cerebro_profile: str 
             raise HTTPException(400, "Provide two different named indexes")
         method, path = "POST", "/_reindex?wait_for_completion=false"
         body = {"source": {"index": source}, "dest": {"index": destination, "op_type": "create"}}
-    elif action in static:
-        method, path = static[action]
-    elif action in named:
+    elif action in STATIC_OPERATIONS:
+        method, path = STATIC_OPERATIONS[action]
+    elif action in NAMED_OPERATIONS:
         if action in ("index_force_merge", "index_clear_cache") and payload.name == "_all":
             raise HTTPException(400, "Provide one named index")
-        method, pattern = named[action]; path = pattern.format(segment(payload.name))
-    elif action in double:
-        method, pattern = double[action]; path = pattern.format(segment(payload.name), segment(payload.secondary))
+        method, pattern = NAMED_OPERATIONS[action]; path = pattern.format(segment(payload.name))
+    elif action in TWO_NAME_OPERATIONS:
+        method, pattern = TWO_NAME_OPERATIONS[action]; path = pattern.format(segment(payload.name), segment(payload.secondary))
     else:
         raise HTTPException(400, "Unknown operation")
     if method not in ("GET", "HEAD") and action != "analyze" and os.getenv("ALLOW_WRITES", "false").lower() != "true":

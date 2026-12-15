@@ -18,6 +18,7 @@ export default function IndexMaintenance({cluster, profile, api, request}) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const sequence = useRef(0)
+  const pending = useRef(false)
 
   useEffect(() => () => { sequence.current++ }, [])
 
@@ -31,6 +32,7 @@ export default function IndexMaintenance({cluster, profile, api, request}) {
 
   async function submit(event) {
     event.preventDefault()
+    if (pending.current) return
     const source = name.trim()
     const target = destination.trim()
     if (!validName(source) || (action === 'index_reindex' && (!validName(target) || source === target))) {
@@ -41,6 +43,7 @@ export default function IndexMaintenance({cluster, profile, api, request}) {
     if (!window.confirm(`${actions[action]} on cluster ${cluster}, ${targetDescription}? Names may be aliases or data streams covering multiple indexes. This changes cluster data or resources.`)) return
 
     const id = ++sequence.current
+    pending.current = true
     setBusy(true)
     setError('')
     setResult(null)
@@ -51,9 +54,9 @@ export default function IndexMaintenance({cluster, profile, api, request}) {
       })
       if (id === sequence.current) setResult(data)
     } catch (err) {
-      if (id === sequence.current) setError(err.message)
+      if (id === sequence.current) setError(`${err.message} The operation outcome may be unknown. Check cluster state and tasks before retrying.`)
     } finally {
-      if (id === sequence.current) setBusy(false)
+      if (id === sequence.current) {pending.current = false; setBusy(false)}
     }
   }
 
