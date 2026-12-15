@@ -36,7 +36,7 @@ await waitFor(()=>assert.ok(ui.getByRole('alert').textContent.includes('outcome 
 cleanup()
 for (const Component of [IndexMaintenance, TemplateManager]) {
   let rejectRequest, count = 0
-  const pendingApi = () => {count++; return new Promise((resolve,reject) => {rejectRequest = reject})}
+  const pendingApi = path => path.endsWith('/quotas') ? Promise.resolve([]) : (count++, new Promise((resolve,reject) => {rejectRequest = reject}))
   ui = render(<Component cluster="prod" profile="p" api={pendingApi} request={request}/> )
   if (Component === TemplateManager) {
     fireEvent.change(ui.getByLabelText('Operation'), {target:{value:'component_save'}})
@@ -49,4 +49,19 @@ for (const Component of [IndexMaintenance, TemplateManager]) {
   await waitFor(()=>assert.ok(ui.getByRole('alert').textContent.includes('outcome may be unknown')))
   cleanup()
 }
+let quotaRequests = []
+const quotaApi = async (path, options = {}) => {
+  quotaRequests.push([path, options])
+  if (options.method === 'PUT') return {ok:true}
+  return []
+}
+ui = render(<IndexMaintenance cluster="prod" profile="p" api={quotaApi} request={request} canManage={true}/> )
+fireEvent.change(ui.getByLabelText('Index name or pattern'), {target:{value:'logs*'}})
+fireEvent.change(ui.getByLabelText('Block threshold (GiB)'), {target:{value:'45.1'}})
+fireEvent.submit(ui.getByText('Save quota rule').closest('form'))
+await waitFor(() => assert.ok(quotaRequests.some(([, options]) => options.method === 'PUT')))
+const savedQuota = quotaRequests.find(([, options]) => options.method === 'PUT')
+assert.deepEqual(JSON.parse(savedQuota[1].body), {index:'logs*', threshold_bytes:Math.round(45.1 * 1024 ** 3)})
+assert.match(confirmation, /each index matching logs\* on prod/)
+cleanup()
 dom.window.close();console.log('PASS: operation targets, pending guard, error visibility, and unknown outcomes')

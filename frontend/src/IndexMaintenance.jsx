@@ -10,7 +10,34 @@ function validName(name) {
   return /^[a-zA-Z0-9_.-]+$/.test(name) && !['.', '..', '_all'].includes(name)
 }
 
-export default function IndexMaintenance({cluster, profile, api, request}) {
+function IndexQuotas({cluster, profile, api, request, canManage}) {
+  const [rules, setRules] = useState([]), [index, setIndex] = useState(''), [gib, setGib] = useState('45'), [error, setError] = useState('')
+  const headers = {'X-Cerebro-Profile': profile}
+  const base = `/api/clusters/${encodeURIComponent(cluster)}/quotas`
+  async function refresh() { try { setRules(await api(base, {headers})); setError('') } catch (e) { setError(e.message) } }
+  useEffect(() => { refresh() }, [cluster, profile])
+  async function save(e) {
+    e.preventDefault()
+    const bytes = Math.round(Number(gib) * 1024 ** 3)
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) { setError('Enter a positive threshold in GiB within the supported range.'); return }
+    if (!window.confirm(`Automatically block writes to each index matching ${index} on ${cluster} when its primary storage reaches ${gib} GiB?`)) return
+    try { await api(base, {...request('PUT', {index, threshold_bytes: bytes}), headers}); setIndex(''); await refresh() } catch (e) { setError(e.message) }
+  }
+  async function remove(name) {
+    if (!window.confirm(`Remove the quota rule for ${name}? An existing write block will remain.`)) return
+    try { await api(`${base}/${encodeURIComponent(name)}`, {...request('DELETE'), headers}); await refresh() } catch (e) { setError(e.message) }
+  }
+  return <section><h2>Index quota</h2>
+    <p>Automatically block writes when primary shard store reaches the threshold. Polling and in-flight writes can exceed it. This is not a hard storage limit. Replicas and translogs are excluded. Rules do not unblock indexes.</p>
+    <p>The backend must remain running with writes enabled. Enter an exact index name or a * wildcard pattern such as abc*. Each matching standalone index has its own threshold. Wildcard patterns exclude hidden indexes, data streams and their backing indexes. Check errors and monitoring status regularly.</p>
+    {error && <div className="error" role="alert">{error}</div>}
+    <button type="button" onClick={refresh}>Refresh quotas</button>
+    <div className="scroll"><table><thead><tr><th>Index</th><th>Threshold</th><th>Status</th><th>Primary bytes</th><th>Last check</th>{canManage && <th>Action</th>}</tr></thead><tbody>{rules.map(rule => <tr key={rule.index}><td>{rule.index}</td><td>{(rule.threshold_bytes / 1024 ** 3).toFixed(2)} GiB</td><td>{rule.status.state}{rule.status.message ? `: ${rule.status.message}` : ''}{rule.status.indices && <ul>{Object.entries(rule.status.indices).map(([name, status]) => <li key={name}>{name}: {status.state}{status.message ? `: ${status.message}` : ''}{status.primary_bytes != null ? ` (${status.primary_bytes} bytes)` : ''}</li>)}</ul>}</td><td>{rule.status.primary_bytes ?? '—'}</td><td>{rule.status.checked_at ? new Date(rule.status.checked_at * 1000).toLocaleString() : '—'}</td>{canManage && <td><button onClick={() => remove(rule.index)}>Remove rule</button></td>}</tr>)}</tbody></table></div>
+    {canManage && <form className="operation" onSubmit={save}><label>Index name or pattern<input required value={index} onChange={e => setIndex(e.target.value)} /></label><label>Block threshold (GiB)<input required type="number" min="0.000001" step="any" value={gib} onChange={e => setGib(e.target.value)} /></label><button>Save quota rule</button></form>}
+  </section>
+}
+
+export default function IndexMaintenance({cluster, profile, api, request, canManage}) {
   const [action, setAction] = useState('index_force_merge')
   const [name, setName] = useState('')
   const [destination, setDestination] = useState('')
@@ -61,6 +88,8 @@ export default function IndexMaintenance({cluster, profile, api, request}) {
   }
 
   return <>
+    <IndexQuotas cluster={cluster} profile={profile} api={api} request={request} canManage={canManage}/>
+    <h2>Maintenance operations</h2>
     <p>These operations require server-side writes and appropriate OpenSearch permissions. A name can be an alias or data stream covering multiple indexes; check its targets first. Submitted work can continue after leaving this page.</p>
     <form className="operation" onSubmit={submit}>
       <label>Operation<select disabled={busy} value={action} onChange={e => edit(setAction, e.target.value)}>

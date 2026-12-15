@@ -543,3 +543,174 @@ def test_cluster_settings_describe_only_accepts_safe_exact_names(client, monkeyp
 def test_profile_rejects_invalid_cluster_ports(url):
     with pytest.raises(ValueError, match='port must be between 1 and 65535'):
         main.validate_profile(main.ClusterProfile(id='example', url=url))
+
+
+def test_index_quota_enforcement_and_failures(client, monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setenv('INDEX_QUOTAS_FILE', str(tmp_path / 'quotas.json'))
+    monkeypatch.setenv('ALLOW_WRITES', 'true')
+    login(client); add_cluster(client)
+    calls = []
+    state = {'bytes': 44, 'failed': 0, 'total': 2, 'uuid': 'uuid-1', 'stats_uuid': 'uuid-1', 'alias': False, 'missing': False, 'ack': True}
+    async def fake(cluster, profile, username, method, path, **kwargs):
+        calls.append((method, path))
+        if path.startswith('/_resolve/index/'):
+            if path.endswith('/bad'):
+                return {'status': 200, 'data': {'indices': [None]}}
+            return {'status': 200, 'data': {'indices': [] if state['alias'] else [{'name':'logs'}], 'aliases': [{'name':'logs'}] if state['alias'] else [], 'data_streams': []}}
+        if path.endswith('/_settings'):
+            return {'status': 200, 'data': {'logs': {'settings': {'index': {'uuid': state['uuid'], 'number_of_shards': '2'}}}}}
+        if '_stats/store' in path:
+            shards = {'0': [{'routing': {'primary': True}}], '1': [{'routing': {'primary': True}}]}
+            if state['missing']: del shards['1']
+            return {'status': 200, 'data': {'_shards': {'failed': state['failed'], 'total': state['total'], 'successful': 2}, 'indices': {'logs': {'uuid': state['stats_uuid'], 'shards': shards, 'primaries': {'store': {'size_in_bytes': state['bytes']}}}}}}
+        if path.endswith('/_block/write'):
+            return {'status': 200, 'data': {'acknowledged': state['ack'], 'shards_acknowledged': state['ack'], 'indices': [{'name':'logs', 'blocked': state['ack']}]}}
+        raise AssertionError(path)
+    monkeypatch.setattr(main, 'upstream', fake)
+    endpoint = '/api/clusters/one/quotas'
+    assert client.put(endpoint, json={'index':'logs', 'threshold_bytes':45}).status_code == 200
+    assert (tmp_path / 'quotas.json').stat().st_mode & 0o777 == 0o600
+    rule = main.load_quotas()[0]
+    asyncio.run(main.check_quota(rule))
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'below_threshold'
+    assert ('PUT', '/logs/_block/write') not in calls
+    state['bytes'] = 45
+    asyncio.run(main.check_quota(rule))
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'blocked'
+    assert ('PUT', '/logs/_block/write') in calls
+    state['total'] = 4  # Two unassigned replicas do not make the two primaries incomplete.
+    calls.clear()
+    asyncio.run(main.check_quota(rule))
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'blocked'
+    assert ('PUT', '/logs/_block/write') in calls
+    for change in ({'failed':1}, {'missing':True}, {'uuid':'replacement'}, {'stats_uuid':'replacement'}, {'alias':True}, {'ack':False}):
+        state.update({'failed':0, 'missing':False, 'uuid':'uuid-1', 'stats_uuid':'uuid-1', 'alias':False, 'ack':True})
+        state.update(change)
+        calls.clear()
+        asyncio.run(main.check_quota(rule))
+        assert main.quota_status[main.quota_key(rule)]['state'] == 'error'
+        if 'ack' not in change: assert ('PUT', '/logs/_block/write') not in calls
+    state.update({'failed':0, 'missing':False, 'uuid':'uuid-1', 'stats_uuid':'uuid-1', 'alias':False, 'ack':True})
+    bad_rule = rule.model_copy(update={'index': 'bad'})
+    async def check_both():
+        await main.check_quota(bad_rule)
+        await main.check_quota(rule)
+    asyncio.run(check_both())
+    assert main.quota_status[main.quota_key(bad_rule)]['state'] == 'error'
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'blocked'
+    real_metadata = main.quota_index_metadata
+    async def unexpected_metadata(cluster, profile, username, index):
+        if index == 'bad':
+            raise AttributeError('malformed upstream data')
+        return await real_metadata(cluster, profile, username, index)
+    monkeypatch.setattr(main, 'quota_index_metadata', unexpected_metadata)
+    asyncio.run(check_both())
+    assert main.quota_status[main.quota_key(bad_rule)]['state'] == 'error'
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'blocked'
+    monkeypatch.setenv('AUTH_MODE', 'ldap')
+    monkeypatch.setenv('CONNECTION_ADMINS', 'operator')
+    monkeypatch.setenv('LDAP_ALLOWED_USERS', 'someone-else')
+    calls.clear()
+    asyncio.run(main.check_quota(rule))
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'error'
+    assert not calls
+    monkeypatch.setenv('AUTH_MODE', 'local')
+    monkeypatch.setenv('ALLOW_WRITES', 'false')
+    calls.clear()
+    asyncio.run(main.check_quota(rule))
+    assert not calls
+    assert client.put(endpoint, json={'index':'other', 'threshold_bytes':45}).status_code == 403
+    assert client.delete(endpoint + '/logs').status_code == 200
+    assert main.load_quotas() == []
+
+
+def test_quota_monitor_recovers_from_corrupt_configuration(client, monkeypatch, tmp_path):
+    import asyncio
+    path = tmp_path / 'quotas.json'
+    monkeypatch.setenv('INDEX_QUOTAS_FILE', str(path))
+    path.write_text('null')
+    rule = main.QuotaRule(cluster='one', profile='one', index='logs', uuid='uuid', username='operator', threshold_bytes=45)
+    checks = []
+    sleeps = 0
+    async def fake_check(item):
+        checks.append(item)
+    async def fake_sleep(_seconds):
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps == 1:
+            path.write_text(json.dumps([rule.model_dump()]))
+        else:
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(main, 'check_quota', fake_check)
+    monkeypatch.setattr(main.asyncio, 'sleep', fake_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main.quota_monitor())
+    assert checks == [rule]
+    path.write_text('[null]')
+    with pytest.raises(ValueError, match='objects'):
+        main.load_quotas()
+
+
+def test_wildcard_quota_discovers_individual_indexes_and_pins_uuid(client, monkeypatch, tmp_path):
+    import asyncio
+    from urllib.parse import unquote
+    monkeypatch.setenv('INDEX_QUOTAS_FILE', str(tmp_path / 'quotas.json'))
+    monkeypatch.setenv('ALLOW_WRITES', 'true')
+    login(client); add_cluster(client)
+    indexes = {'abcd': ['id-a', 44], 'abc-two': ['id-b', 45]}
+    calls = []
+    resolution = {'failure': False}
+    async def fake(cluster, profile, username, method, path, **kwargs):
+        path = unquote(path)
+        calls.append((method, path))
+        if path.startswith('/_resolve/index/abc*'):
+            if resolution['failure']:
+                return {'status': 503, 'data': {}}
+            return {'status': 200, 'data': {'indices': [{'name': name} for name in indexes] + [{'name': 'abc-stream', 'data_stream': 'stream'}], 'aliases': [{'name': 'abc-alias'}], 'data_streams': []}}
+        if path.startswith('/_resolve/index/'):
+            name = path.rsplit('/', 1)[-1]
+            return {'status': 200, 'data': {'indices': [{'name': name}], 'aliases': [], 'data_streams': []}}
+        name = path.split('/')[1]
+        uuid, size = indexes[name]
+        if path.endswith('/_settings'):
+            return {'status': 200, 'data': {name: {'settings': {'index': {'uuid': uuid, 'number_of_shards': '1'}}}}}
+        if '_stats/store' in path:
+            return {'status': 200, 'data': {'_shards': {'failed': 0}, 'indices': {name: {'uuid': uuid, 'shards': {'0': [{'routing': {'primary': True}}]}, 'primaries': {'store': {'size_in_bytes': size}}}}}}
+        if path.endswith('/_block/write'):
+            return {'status': 200, 'data': {'acknowledged': True, 'shards_acknowledged': True, 'indices': [{'name': name, 'blocked': True}]}}
+        raise AssertionError(path)
+    monkeypatch.setattr(main, 'upstream', fake)
+    endpoint = '/api/clusters/one/quotas'
+    assert client.put(endpoint, json={'index': 'abc*', 'threshold_bytes': 45}).status_code == 200
+    asyncio.run(main.check_quota(main.load_quotas()[0]))
+    rule = main.load_quotas()[0]
+    assert rule.index_uuids == {'abcd': 'id-a', 'abc-two': 'id-b'}
+    status = main.quota_status[main.quota_key(rule)]
+    assert status['indices']['abcd']['state'] == 'below_threshold'
+    assert status['indices']['abc-two']['state'] == 'blocked'
+    assert ('PUT', '/abc-two/_block/write') in calls
+    assert not any(method == 'PUT' and '*' in path for method, path in calls)
+    assert 'abc-stream' not in status['indices']
+    resolution['failure'] = True
+    calls.clear()
+    asyncio.run(main.check_quota(rule))
+    assert main.quota_status[main.quota_key(rule)]['state'] == 'error'
+    assert not any(method == 'PUT' for method, _ in calls)
+    resolution['failure'] = False
+    indexes['abc-new'] = ['id-c', 46]
+    indexes['abcd'] = ['replacement', 50]
+    calls.clear()
+    asyncio.run(main.check_quota(rule))
+    rule = main.load_quotas()[0]
+    status = main.quota_status[main.quota_key(rule)]
+    assert status['state'] == 'error'
+    assert status['indices']['abcd']['state'] == 'error'
+    assert status['indices']['abc-new']['state'] == 'blocked'
+    assert rule.index_uuids['abcd'] == 'id-a'
+    assert rule.index_uuids['abc-new'] == 'id-c'
+    assert ('PUT', '/abcd/_block/write') not in calls
+    assert client.put(endpoint, json={'index': 'abc*', 'threshold_bytes': 40}).status_code == 200
+    assert main.load_quotas()[0].index_uuids['abcd'] == 'id-a'
+    assert client.delete(endpoint + '/abc%2A').status_code == 200
+    assert main.load_quotas() == []

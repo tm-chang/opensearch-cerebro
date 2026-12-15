@@ -136,7 +136,7 @@ function Dashboard({user,onLogout}) {
   {selected&&tab==='Shard placement'&&<ShardPlacement overview={overview}/>}
   {selected&&tab==='Shard relocation'&&<ShardRelocation key={identity} cluster={cluster} profile={selected.profile} api={api} request={request} initialMove={moveSelection?.identity===identity?moveSelection.move:null}/>}
   {selected&&tab==='Tasks'&&<TaskManager key={identity} cluster={cluster} profile={selected.profile} api={api} request={request}/>}
-  {selected&&tab==='Index maintenance'&&<IndexMaintenance key={identity} cluster={cluster} profile={selected.profile} api={api} request={request}/>}
+  {selected&&tab==='Index maintenance'&&<IndexMaintenance key={identity} cluster={cluster} profile={selected.profile} api={api} request={request} canManage={user.connection_admin}/>}
   {selected&&tab==='Template management'&&<TemplateManager key={identity} cluster={cluster} profile={selected.profile} api={api} request={request}/>}
   {selected&&tab==='Cluster settings'&&<ClusterSettings key={identity} cluster={cluster} profile={selected.profile} api={api} request={request}/>}
   {selected&&tab==='Cluster diagnostics'&&<Diagnostics key={identity} cluster={cluster} profile={selected.profile}/>}

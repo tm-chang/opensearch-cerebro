@@ -9,7 +9,8 @@ RUN npm run build
 FROM python:3.14-slim-bookworm AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    CLUSTERS_FILE=/data/clusters.json
+    CLUSTERS_FILE=/data/clusters.json \
+    INDEX_QUOTAS_FILE=/data/index-quotas.json
 WORKDIR /app
 COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt \

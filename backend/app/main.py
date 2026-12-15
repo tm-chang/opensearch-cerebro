@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -26,6 +27,51 @@ login_attempts = []
 profiles = {}
 relocation_previews = {}
 cluster_lock = threading.RLock()
+quota_status = {}
+
+class QuotaRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cluster: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
+    profile: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
+    index: str = Field(pattern=r"^[a-z0-9_.*-]{1,255}$")
+    uuid: str = Field(max_length=256)
+    index_uuids: dict[str, str] = Field(default_factory=dict)
+    username: str = Field(min_length=1, max_length=256)
+    threshold_bytes: int = Field(gt=0, le=2**63-1, strict=True)
+
+class QuotaInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    index: str = Field(pattern=r"^[a-z0-9_.*-]{1,255}$")
+    threshold_bytes: int = Field(gt=0, le=2**63-1, strict=True)
+
+def quota_path():
+    return Path(os.getenv("INDEX_QUOTAS_FILE", "index-quotas.json"))
+
+def load_quotas():
+    path = quota_path()
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text())
+    if not isinstance(data, list):
+        raise ValueError("Quota configuration must be an array")
+    if not all(isinstance(item, dict) for item in data):
+        raise ValueError("Quota rules must be objects")
+    rules = [QuotaRule(**item) for item in data]
+    if len({(r.cluster, r.profile, r.index) for r in rules}) != len(rules):
+        raise ValueError("Duplicate quota rule")
+    return rules
+
+def save_quotas(rules):
+    path = quota_path()
+    temp = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    try:
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump([r.model_dump() for r in rules], out, indent=2)
+            out.write("\n")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 class Cluster(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -180,11 +226,26 @@ async def lifespan(app):
     profiles.clear()
     profiles.update(load_profiles())
     load_clusters()
-    yield
-    sessions.clear()
-    login_attempts.clear()
-    profiles.clear()
-    relocation_previews.clear()
+    load_quotas()
+    try:
+        app.state.quota_poll_seconds = max(5, int(os.getenv("INDEX_QUOTA_POLL_SECONDS", "60")))
+    except ValueError as exc:
+        raise ValueError("INDEX_QUOTA_POLL_SECONDS must be an integer") from exc
+    app.state.quota_lock = asyncio.Lock()
+    task = asyncio.create_task(quota_monitor())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        sessions.clear()
+        login_attempts.clear()
+        profiles.clear()
+        relocation_previews.clear()
+        quota_status.clear()
 
 app = FastAPI(title="OpenSearch Cerebro", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
@@ -309,6 +370,206 @@ async def upstream(cluster_id, expected_profile, username, method, path, **kwarg
     except ValueError:
         data = result.text
     return {"status": result.status_code, "data": data}
+
+def quota_key(rule):
+    return (rule.cluster, rule.profile, rule.index)
+
+async def quota_index_metadata(cluster, profile, username, index):
+    if index in (".", "..", "_all") or index[0] in "_-+" or index.startswith(".ds-"):
+        raise ValueError("Enter an exact index name")
+    name = quote(index, safe="")
+    result = await upstream(cluster, profile, username, "GET", f"/_resolve/index/{name}")
+    data = result.get("data")
+    if result["status"] != 200 or not isinstance(data, dict):
+        raise ValueError("Cannot resolve the index")
+    indices = data.get("indices", [])
+    if not isinstance(indices, list) or len(indices) != 1 or not isinstance(indices[0], dict) or indices[0].get("name") != index or indices[0].get("data_stream") or data.get("aliases") or data.get("data_streams"):
+        raise ValueError("Use an exact standalone index, not an alias or data stream backing index")
+    result = await upstream(cluster, profile, username, "GET", f"/{name}/_settings")
+    try:
+        settings = result["data"][index]["settings"]["index"]
+        uuid = settings["uuid"]
+        shards = int(settings["number_of_shards"])
+        if result["status"] != 200 or not uuid or shards <= 0:
+            raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Cannot verify index UUID and primary shard count")
+    return uuid, shards
+
+async def resolve_quota_pattern(rule):
+    result = await upstream(rule.cluster, rule.profile, rule.username, "GET", f"/_resolve/index/{quote(rule.index, safe='')}?expand_wildcards=open")
+    data = result.get("data")
+    if result.get("status") != 200 or not isinstance(data, dict) or not isinstance(data.get("indices"), list):
+        raise ValueError("Cannot resolve index pattern")
+    names = []
+    for item in data["indices"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ValueError("Malformed index pattern resolution")
+        name = item["name"]
+        if not re.fullmatch(r"[a-z0-9_.-]{1,255}", name) or name in (".", "..", "_all") or name[0] in "_-+":
+            raise ValueError("Invalid index name in pattern resolution")
+        # Data stream backing indexes must not be blocked by quota rules.
+        if item.get("data_stream") or name.startswith(".ds-"):
+            continue
+        # Do not trust a malformed or unexpected response to expand the scope.
+        pattern = "^" + re.escape(rule.index).replace(r"\*", ".*") + "$"
+        if not re.fullmatch(pattern, name):
+            raise ValueError("Unexpected index in pattern resolution")
+        names.append(name)
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate index in pattern resolution")
+    return sorted(names)
+
+async def check_quota(rule):
+    async with app.state.quota_lock:
+        try:
+            if "*" not in rule.index:
+                quota_status[quota_key(rule)] = await _check_quota(rule)
+                return
+            # Check the owner and upstream authorization before discovering or pinning indexes.
+            validate_quota_owner(rule)
+            names = await resolve_quota_pattern(rule)
+            statuses = {}
+            for name in names:
+                try:
+                    uuid, _ = await quota_index_metadata(rule.cluster, rule.profile, rule.username, name)
+                    if name not in rule.index_uuids:
+                        with cluster_lock:
+                            rules = load_quotas()
+                            current = next((r for r in rules if quota_key(r) == quota_key(rule)), None)
+                            if current != rule:
+                                raise ValueError("Quota rule changed during check")
+                            rule = rule.model_copy(update={"index_uuids": {**rule.index_uuids, name: uuid}})
+                            save_quotas([rule if quota_key(r) == quota_key(rule) else r for r in rules])
+                    statuses[name] = await _check_quota(rule, name, rule.index_uuids[name])
+                except (HTTPException, ValueError, OSError, KeyError, TypeError) as exc:
+                    message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                    logging.getLogger(__name__).warning("Index quota %s/%s: %s", rule.cluster, name, message)
+                    statuses[name] = {"state": "error", "message": message, "checked_at": time.time()}
+                except Exception:
+                    logging.getLogger(__name__).exception("Unexpected quota check error for %s/%s", rule.cluster, name)
+                    statuses[name] = {"state": "error", "message": "Unexpected quota check error; inspect server logs", "checked_at": time.time()}
+            state = "error" if any(s["state"] == "error" for s in statuses.values()) else "monitoring"
+            quota_status[quota_key(rule)] = {"state": state, "indices": statuses, "checked_at": time.time()}
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Error checking index quota %s/%s", rule.cluster, rule.index)
+            message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            quota_status[quota_key(rule)] = {"state": "error", "message": message or "Unexpected quota check error; inspect server logs", "checked_at": time.time()}
+
+def validate_quota_owner(rule):
+    if os.getenv("ALLOW_WRITES", "false").lower() != "true":
+        raise ValueError("Write operations are disabled")
+    if not connection_admin(rule.username):
+        raise ValueError("Rule owner is no longer a connection administrator")
+    if os.getenv("AUTH_MODE", "local") == "ldap" and rule.username not in allowed_ldap_users():
+        raise ValueError("Rule owner is no longer allowed to sign in")
+    if os.getenv("AUTH_MODE", "local") == "local" and rule.username != os.getenv("APP_USERNAME"):
+        raise ValueError("Rule owner is no longer allowed to sign in")
+
+async def _check_quota(rule, index_name=None, expected_uuid=None):
+    key = quota_key(rule)
+    index_name = index_name or rule.index
+    expected_uuid = expected_uuid or rule.uuid
+    try:
+        validate_quota_owner(rule)
+        uuid, primary_shards = await quota_index_metadata(rule.cluster, rule.profile, rule.username, index_name)
+        if uuid != expected_uuid:
+            raise ValueError("Index UUID changed; recreate the rule after checking the index")
+        result = await upstream(rule.cluster, rule.profile, rule.username, "GET", f"/{quote(index_name, safe='')}/_stats/store?level=shards")
+        data = result["data"]
+        try:
+            if result["status"] != 200 or data["_shards"]["failed"] != 0:
+                raise ValueError()
+            index = data["indices"][index_name]
+            if index["uuid"] != expected_uuid:
+                raise ValueError()
+            shards = index["shards"]
+            primary_copies = [copy for copies in shards.values() for copy in copies if copy["routing"]["primary"]]
+            if set(shards) != {str(i) for i in range(primary_shards)} or len(primary_copies) != primary_shards or any(sum(copy["routing"]["primary"] is True for copy in copies) != 1 for copies in shards.values()):
+                raise ValueError()
+            size = index["primaries"]["store"]["size_in_bytes"]
+            if type(size) is not int or size < 0:
+                raise ValueError()
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("Incomplete or failed shard statistics")
+        status = {"state": "below_threshold", "primary_bytes": size, "checked_at": time.time()}
+        if size >= rule.threshold_bytes:
+            with cluster_lock:
+                current = next((r for r in load_quotas() if quota_key(r) == key), None)
+            if current != rule or os.getenv("ALLOW_WRITES", "false").lower() != "true":
+                raise ValueError("Quota rule changed during check")
+            result = await upstream(rule.cluster, rule.profile, rule.username, "PUT", f"/{quote(index_name, safe='')}/_block/write")
+            response = result["data"]
+            entries = response.get("indices") if isinstance(response, dict) else None
+            if result["status"] >= 300 or not isinstance(response, dict) or response.get("acknowledged") is not True or response.get("shards_acknowledged") is not True or not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict) or entries[0].get("name") != index_name or entries[0].get("blocked") is not True or entries[0].get("exception"):
+                raise ValueError(f"Write block was not acknowledged (HTTP {result['status']})")
+            status["state"] = "blocked"
+        return status
+    except (HTTPException, ValueError, OSError, KeyError, TypeError) as exc:
+        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        logging.getLogger(__name__).warning("Index quota %s/%s: %s", rule.cluster, index_name, message)
+        return {"state": "error", "message": message, "checked_at": time.time()}
+
+async def quota_monitor():
+    while True:
+        try:
+            for rule in load_quotas():
+                await check_quota(rule)
+        except (ValueError, OSError) as exc:
+            logging.getLogger(__name__).error("Cannot load index quotas: %s", exc)
+        await asyncio.sleep(app.state.quota_poll_seconds)
+
+@app.get("/api/clusters/{cluster_id}/quotas")
+async def get_quotas(cluster_id: str, x_cerebro_profile: str = Header(), username: str = Depends(authenticated)):
+    connection = find_cluster(cluster_id)
+    if not connection or not profile_access(username, profiles[connection.profile]):
+        raise HTTPException(404, "Cluster not found")
+    if connection.profile != x_cerebro_profile:
+        raise HTTPException(409, "Connection changed; reload the page before trying again")
+    return [{"index": r.index, "threshold_bytes": r.threshold_bytes, "uuid": r.uuid, "status": quota_status.get(quota_key(r), {"state": "pending"})} for r in load_quotas() if r.cluster == cluster_id and r.profile == x_cerebro_profile]
+
+@app.put("/api/clusters/{cluster_id}/quotas")
+async def put_quota(cluster_id: str, payload: QuotaInput, x_cerebro_profile: str = Header(), username: str = Depends(authenticated)):
+    if not connection_admin(username):
+        raise HTTPException(403, "Connection administration is not permitted")
+    if os.getenv("ALLOW_WRITES", "false").lower() != "true":
+        raise HTTPException(403, "Write operations are disabled")
+    try:
+        if payload.index in (".", "..", "_all") or payload.index[0] in "_-+" or payload.index.startswith(".ds-"):
+            raise ValueError("Enter an index name or wildcard pattern")
+        uuid = "" if "*" in payload.index else (await quota_index_metadata(cluster_id, x_cerebro_profile, username, payload.index))[0]
+        rule = QuotaRule(cluster=cluster_id, profile=x_cerebro_profile, index=payload.index, uuid=uuid, username=username, threshold_bytes=payload.threshold_bytes)
+        async with app.state.quota_lock:
+            with cluster_lock:
+                connection = find_cluster(cluster_id)
+                if not connection or connection.profile != x_cerebro_profile or not profile_access(username, profiles[connection.profile]):
+                    raise HTTPException(409, "Connection changed; reload the page before trying again")
+                existing_rules = load_quotas()
+                existing = next((r for r in existing_rules if quota_key(r) == quota_key(rule)), None)
+                if existing and "*" in rule.index:
+                    rule = rule.model_copy(update={"index_uuids": existing.index_uuids})
+                rules = [r for r in existing_rules if quota_key(r) != quota_key(rule)]
+                save_quotas(rules + [rule])
+            quota_status.pop(quota_key(rule), None)
+        return {"ok": True, "uuid": uuid}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.delete("/api/clusters/{cluster_id}/quotas/{index}")
+async def delete_quota(cluster_id: str, index: str, x_cerebro_profile: str = Header(), username: str = Depends(authenticated)):
+    if not connection_admin(username):
+        raise HTTPException(403, "Connection administration is not permitted")
+    connection = find_cluster(cluster_id)
+    if not connection or not profile_access(username, profiles[connection.profile]):
+        raise HTTPException(404, "Cluster not found")
+    if connection.profile != x_cerebro_profile:
+        raise HTTPException(409, "Connection changed; reload the page before trying again")
+    async with app.state.quota_lock:
+        with cluster_lock:
+            rules = load_quotas()
+            save_quotas([r for r in rules if quota_key(r) != (cluster_id, x_cerebro_profile, index)])
+        quota_status.pop((cluster_id, x_cerebro_profile, index), None)
+    return {"ok": True}
 
 @app.get("/api/clusters/{cluster_id}/overview")
 async def overview(cluster_id: str, x_cerebro_profile: str = Header(), username: str = Depends(authenticated)):
