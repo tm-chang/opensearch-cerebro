@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!.dockerignore
+!LICENSE
+!LICENSE.cerebro
+!backend/
+!backend/requirements.txt
+!backend/app/
+!backend/app/*.py
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/vite.config.js
+!frontend/src/
+!frontend/src/*.jsx
+!frontend/src/*.css

@@ -85,6 +85,46 @@ Existing `clusters.json` files from the earlier version contain URLs and credent
 
 If another browser session changes the selected connection's profile, operations from the stale session return HTTP 409. Reload the page and check the selected cluster before retrying.
 
+## Container image
+
+Build the image from this directory with a Docker-compatible builder:
+
+```sh
+docker build -t opensearch-cerebro:local .
+```
+
+The image serves the built frontend and API on port 8000 in one process. It runs as a non-root user and preserves the application's localhost Host and Origin restrictions. Prepare `APP_USERNAME` and `APP_PASSWORD_HASH` as described above, then start a local test container:
+
+```sh
+export AUTH_MODE=local
+export APP_USERNAME=operator
+export APP_PASSWORD_HASH='paste-the-generated-hash-here'
+docker run --rm --name opensearch-cerebro \
+  -p 127.0.0.1:8000:8000 \
+  --env AUTH_MODE --env APP_USERNAME --env APP_PASSWORD_HASH \
+  --mount type=volume,source=opensearch-cerebro-data,target=/data \
+  opensearch-cerebro:local
+```
+
+Open `http://127.0.0.1:8000`. The image starts with no OpenSearch profiles. To use a cluster, mount an administrator-controlled profiles JSON file and any CA bundle read-only, set `CLUSTER_PROFILES_FILE` to its container path, and provide its referenced credential environment variables to the container. For example, with a profile using `OS_PROD_USER` and `OS_PROD_PASSWORD` and referring to `/config/ca.pem`:
+
+```sh
+# Set OS_PROD_USER and OS_PROD_PASSWORD in your environment first.
+docker run --rm --name opensearch-cerebro \
+  -p 127.0.0.1:8000:8000 \
+  --env AUTH_MODE --env APP_USERNAME --env APP_PASSWORD_HASH \
+  --env OS_PROD_USER --env OS_PROD_PASSWORD \
+  --env CLUSTER_PROFILES_FILE=/config/cluster-profiles.json \
+  --mount type=bind,source="$PWD/backend/cluster-profiles.json",target=/config/cluster-profiles.json,readonly \
+  --mount type=bind,source="$PWD/ca.pem",target=/config/ca.pem,readonly \
+  --mount type=volume,source=opensearch-cerebro-data,target=/data \
+  opensearch-cerebro:local
+```
+
+The container runs as UID and GID 10001. The runtime user must be able to read mounted configuration and write `/data`, where connections are stored. A named volume retains connections across container replacement; protect it and back it up as appropriate. Profiles, credentials, private keys, `.env`, development dependencies and local data are excluded from the image build context. The image does not disable TLS certificate verification. Writes remain disabled unless explicitly enabled.
+
+For a future Kubernetes test, use one replica and one worker, mount the profiles and CA through appropriate Kubernetes resources, supply credentials through Secrets, and provide writable persistent storage for `/data`. The existing local-only Host and Origin checks require access through `kubectl port-forward deployment/<name> 8000:8000` on local port 8000. HTTP probes must set `Host: localhost`; a TCP probe checks only that the port is listening. A persistent volume must permit UID or GID 10001 to write to the `/data` directory; mount the directory rather than a single connection file. The container listens on its network interface; restrict pod access with appropriate network controls. Do not expose it through an Ingress or public Service without additional authentication, HTTPS, host/origin configuration and security work. Sessions and login throttling are process-local, so replicas cannot safely share sessions; a restart invalidates sessions. This image is a packaging step, not a production Kubernetes deployment. Before distributing an image, review the licenses of the resolved dependencies and meet the applicable notice and corresponding-source requirements. The image includes the project, original Cerebro, React, React DOM and Scheduler license texts; other dependencies retain their own license terms.
+
 ## LDAP / Active Directory
 
 Configure the backend process instead of the local account:
@@ -104,7 +144,7 @@ export LDAP_CA_BUNDLE='/absolute/path/to/ldap-ca.pem'
 
 ## Security and operational limits
 
-This is a local administrative tool, not a hardened network service. Both servers must stay bound to loopback on a trusted machine. Host and origin checks are configured for localhost only. Profile access is granted per username, but all users authorized for one profile share its OpenSearch service account and its privileges. When writes are enabled those users can issue writes with that account. LDAP group authorization, per-user operation roles and audit logs are not implemented. Restrict LDAP_ALLOWED_USERS and OpenSearch privileges accordingly. Only a trusted server administrator should modify the profiles file, environment or application code. Do not use this implementation as an Internet-facing or hardened multi-tenant service.
+This is a local administrative tool, not a hardened network service. In the local development setup, both servers must stay bound to loopback on a trusted machine. The container listens on its network interface and requires loopback-only port publishing plus network restrictions as described above. Host and origin checks are configured for localhost only. Profile access is granted per username, but all users authorized for one profile share its OpenSearch service account and its privileges. When writes are enabled those users can issue writes with that account. LDAP group authorization, per-user operation roles and audit logs are not implemented. Restrict LDAP_ALLOWED_USERS and OpenSearch privileges accordingly. Only a trusted server administrator should modify the profiles file, environment or application code. Do not use this implementation as an Internet-facing or hardened multi-tenant service.
 
 The login limit allows five attempts across the whole process per five-minute window, including successful attempts. Additional attempts return HTTP 429 until an attempt expires. A user can therefore temporarily prevent others from logging in. The limit is process-local and is reset by restarting the backend; it is not a substitute for directory lockout policies or network protection. Run one worker and do not trust proxy-provided client addresses as a security boundary.
 
