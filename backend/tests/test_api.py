@@ -471,6 +471,36 @@ def test_overview_explains_upstream_timeout_without_exposing_secrets(client, mon
         assert 'private transport details' not in result.json()[section]['data']['error']
 
 
+@pytest.mark.parametrize(('action', 'path'), [
+    ('alert_list', '/_plugins/_alerting/monitors/_search'),
+    ('ml_models', '/_plugins/_ml/models/_search'),
+    ('ml_tasks', '/_plugins/_ml/tasks/_search'),
+])
+def test_plugin_search_lists_send_default_query(client, monkeypatch, action, path):
+    login(client)
+    add_cluster(client)
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if not request.content:
+            return httpx.Response(400, json={'error': 'request body required'})
+        return httpx.Response(200, json={'hits': {'hits': []}})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(main.httpx, 'AsyncClient', lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    endpoint = '/api/clusters/one/plugin-operations'
+    response = client.post(endpoint, json={'action': action})
+    assert response.status_code == 200
+    assert response.json()['status'] == 200
+    assert (requests[-1].method, requests[-1].url.path) == ('GET', path)
+    assert json.loads(requests[-1].content) == {'query': {'match_all': {}}}
+    count = len(requests)
+    response = client.post(endpoint, json={'action': action, 'body': {'query': {'match_none': {}}}})
+    assert response.status_code == 400
+    assert len(requests) == count
+
+
 def test_plugin_management_allowlist_and_write_guards(client, monkeypatch):
     login(client); add_cluster(client)
     seen=[]

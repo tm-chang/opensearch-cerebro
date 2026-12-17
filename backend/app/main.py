@@ -735,14 +735,14 @@ PLUGIN_OPERATIONS = {
     "pipeline_get": ("GET", "/_ingest/pipeline/{}", True, False, "none"),
     "pipeline_save": ("PUT", "/_ingest/pipeline/{}", True, True, "json"),
     "pipeline_delete": ("DELETE", "/_ingest/pipeline/{}", True, True, "none"),
-    "alert_list": ("GET", "/_plugins/_alerting/monitors/_search", False, False, "none"),
+    "alert_list": ("GET", "/_plugins/_alerting/monitors/_search", False, False, "match_all"),
     "alert_alerts": ("GET", "/_plugins/_alerting/monitors/alerts", False, False, "none"),
     "alert_get": ("GET", "/_plugins/_alerting/monitors/{}", True, False, "none"),
     "alert_create": ("POST", "/_plugins/_alerting/monitors", False, True, "json"),
     "alert_update": ("PUT", "/_plugins/_alerting/monitors/{}", True, True, "json"),
     "alert_delete": ("DELETE", "/_plugins/_alerting/monitors/{}", True, True, "none"),
-    "ml_models": ("GET", "/_plugins/_ml/models/_search", False, False, "none"),
-    "ml_tasks": ("GET", "/_plugins/_ml/tasks/_search", False, False, "none"),
+    "ml_models": ("GET", "/_plugins/_ml/models/_search", False, False, "match_all"),
+    "ml_tasks": ("GET", "/_plugins/_ml/tasks/_search", False, False, "match_all"),
     "ml_model_get": ("GET", "/_plugins/_ml/models/{}", True, False, "none"),
     "ml_task_get": ("GET", "/_plugins/_ml/tasks/{}", True, False, "none"),
     "ml_deploy": ("POST", "/_plugins/_ml/models/{}/_deploy", True, True, "none"),
@@ -784,6 +784,8 @@ async def plugin_operations(cluster_id: str, payload: PluginOperation, x_cerebro
         raise HTTPException(400, "This operation does not accept a request body")
     if writes and os.getenv("ALLOW_WRITES", "false").lower() != "true":
         raise HTTPException(403, "Management writes are disabled")
+    if body_mode == "match_all":
+        return await upstream(cluster_id, x_cerebro_profile, username, method, path, json={"query": {"match_all": {}}})
     if body_mode in ("json", "empty"):
         return await upstream(cluster_id, x_cerebro_profile, username, method, path, json=payload.body if body_mode == "json" else {})
     return await upstream(cluster_id, x_cerebro_profile, username, method, path)
